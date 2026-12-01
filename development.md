@@ -82,9 +82,9 @@ npm --version
 
 ### 雲端部署
 
-- GitHub 帐號
-- Render 帐號
-- Vercel 帐號
+- GitHub 帳號
+- Render 帳號
+- Vercel 帳號
 - 可選：Google OAuth 2.0 Client ID
 - 可選：Gemini 或 OpenAI 相容 API Key
 - 可選：VAPID 金鑰
