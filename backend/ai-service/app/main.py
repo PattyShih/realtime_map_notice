@@ -210,25 +210,45 @@ def _extract_json(text: str) -> dict:
     return json.loads(cleaned[start : end + 1])
 
 
+VALID_EVENT_CATEGORIES = frozenset(
+    {
+        "suspected_stalking",
+        "safety",
+        "traffic",
+        "lost_found",
+        "activity",
+        "space",
+        "food",
+        "construction",
+        "other",
+    }
+)
+
+CATEGORY_ALIASES = {
+    "其他": "other",
+    "安全": "safety",
+    "交通": "traffic",
+    "失物招領": "lost_found",
+    "活動": "activity",
+    "空間": "space",
+    "餐飲": "food",
+    "施工": "construction",
+    "疑似跟蹤": "suspected_stalking",
+}
+
+
+def _normalize_category(category: object) -> str:
+    if not isinstance(category, str):
+        return "other"
+    category = category.strip()
+    category = CATEGORY_ALIASES.get(category, category)
+    return category if category in VALID_EVENT_CATEGORIES else "other"
+
+
 def _normalize_evaluation_result(result: dict, fallback_summary: str = "事件內容") -> dict:
     """Normalize common LLM variations before validating the response schema."""
     normalized = dict(result)
-    category_aliases = {
-        "其他": "other",
-        "安全": "safety",
-        "交通": "traffic",
-        "失物招領": "lost_found",
-        "活動": "activity",
-        "空間": "space",
-        "餐飲": "food",
-        "施工": "construction",
-        "疑似跟蹤": "suspected_stalking",
-    }
-    category = normalized.get("category")
-    if isinstance(category, str):
-        normalized["category"] = category_aliases.get(category, "other")
-    else:
-        normalized["category"] = "other"
+    normalized["category"] = _normalize_category(normalized.get("category"))
 
     for field in ("incident_facts", "advice", "emergency_contacts"):
         value = normalized.get(field)
@@ -417,7 +437,9 @@ async def _llm_analyze(payload: EventAnalysisRequest) -> EventAnalysisResponse:
             ANALYSIS_SYSTEM_PROMPT,
             "\n".join(context),
         )
-        return EventAnalysisResponse.model_validate({**result, "provider": "llm"})
+        normalized = dict(result)
+        normalized["category"] = _normalize_category(normalized.get("category"))
+        return EventAnalysisResponse.model_validate({**normalized, "provider": "llm"})
     except (httpx.HTTPError, KeyError, TypeError, ValueError) as e:
         logger.warning("LLM event analysis failed (keyword fallback): %s", e)
         return _keyword_analyze(payload).model_copy(
