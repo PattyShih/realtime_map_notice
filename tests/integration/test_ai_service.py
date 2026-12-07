@@ -152,6 +152,23 @@ async def test_evaluate_event_keyword_mode_blocks_blocked_keyword(monkeypatch) -
 
 
 @pytest.mark.asyncio
+async def test_evaluate_event_blocks_line_id_ad(monkeypatch) -> None:
+    """「Line id xxx」式廣告在純 keyword 模式（含 LLM fallback）也會被硬底線擋下。"""
+    monkeypatch.setattr(ai_service, "MODERATION_PROVIDER", "keyword")
+    monkeypatch.setattr(ai_service, "ANALYSIS_PROVIDER", "keyword")
+
+    payload = make_evaluate_payload()
+    payload["title"] = "[校園/社區宣傳] 打工"
+    payload["message"] = "臨時打工 Line id jy80u7"
+
+    response = await post_evaluate(payload)
+
+    body = response.json()
+    assert body["decision"] == "reject"
+    assert "封鎖關鍵字" in body["reason"]
+
+
+@pytest.mark.asyncio
 async def test_evaluate_event_blocked_keyword_short_circuits_llm(monkeypatch) -> None:
     """LLM 模式下封鎖詞直接拒絕且不呼叫 LLM——Gemini 語意誤判也不放行。"""
     monkeypatch.setattr(ai_service, "MODERATION_PROVIDER", "llm")
