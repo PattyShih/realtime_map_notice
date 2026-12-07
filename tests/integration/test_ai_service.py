@@ -130,6 +130,46 @@ async def test_evaluate_event_llm_failure_falls_back_to_keyword(monkeypatch) -> 
     assert body["analysis"]["provider"] == "keyword"
 
 
+def make_blocked_keyword_payload() -> dict:
+    payload = make_evaluate_payload()
+    payload["title"] = "免費洗髮精發放"
+    payload["message"] = "校園後門免費領取，數量有限"
+    return payload
+
+
+@pytest.mark.asyncio
+async def test_evaluate_event_keyword_mode_blocks_blocked_keyword(monkeypatch) -> None:
+    """純 keyword 模式也必須擋封鎖詞：修補前 /evaluate-event 從未比對封鎖清單。"""
+    monkeypatch.setattr(ai_service, "MODERATION_PROVIDER", "keyword")
+    monkeypatch.setattr(ai_service, "ANALYSIS_PROVIDER", "keyword")
+
+    response = await post_evaluate(make_blocked_keyword_payload())
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["decision"] == "reject"
+    assert "免費" in body["reason"]
+
+
+@pytest.mark.asyncio
+async def test_evaluate_event_blocked_keyword_short_circuits_llm(monkeypatch) -> None:
+    """LLM 模式下封鎖詞直接拒絕且不呼叫 LLM——Gemini 語意誤判也不放行。"""
+    monkeypatch.setattr(ai_service, "MODERATION_PROVIDER", "llm")
+    monkeypatch.setattr(ai_service, "ANALYSIS_PROVIDER", "llm")
+    monkeypatch.setattr(ai_service, "OPENAI_API_KEY", "test-key")
+
+    class NoLLMClient:
+        def __init__(self, timeout: float = 8.0) -> None:
+            raise AssertionError("命中封鎖詞時不應該呼叫 LLM")
+
+    monkeypatch.setattr(ai_service.httpx, "AsyncClient", NoLLMClient)
+
+    response = await post_evaluate(make_blocked_keyword_payload())
+
+    body = response.json()
+    assert body["decision"] == "reject"
+
+
 @pytest.mark.asyncio
 async def test_healthz() -> None:
     transport = ASGITransport(app=ai_service.app)
