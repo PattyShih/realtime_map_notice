@@ -210,25 +210,45 @@ def _extract_json(text: str) -> dict:
     return json.loads(cleaned[start : end + 1])
 
 
+VALID_EVENT_CATEGORIES = frozenset(
+    {
+        "suspected_stalking",
+        "safety",
+        "traffic",
+        "lost_found",
+        "activity",
+        "space",
+        "food",
+        "construction",
+        "other",
+    }
+)
+
+CATEGORY_ALIASES = {
+    "其他": "other",
+    "安全": "safety",
+    "交通": "traffic",
+    "失物招領": "lost_found",
+    "活動": "activity",
+    "空間": "space",
+    "餐飲": "food",
+    "施工": "construction",
+    "疑似跟蹤": "suspected_stalking",
+}
+
+
+def _normalize_category(category: object) -> str:
+    if not isinstance(category, str):
+        return "other"
+    category = category.strip()
+    category = CATEGORY_ALIASES.get(category, category)
+    return category if category in VALID_EVENT_CATEGORIES else "other"
+
+
 def _normalize_evaluation_result(result: dict, fallback_summary: str = "事件內容") -> dict:
     """Normalize common LLM variations before validating the response schema."""
     normalized = dict(result)
-    category_aliases = {
-        "其他": "other",
-        "安全": "safety",
-        "交通": "traffic",
-        "失物招領": "lost_found",
-        "活動": "activity",
-        "空間": "space",
-        "餐飲": "food",
-        "施工": "construction",
-        "疑似跟蹤": "suspected_stalking",
-    }
-    category = normalized.get("category")
-    if isinstance(category, str):
-        normalized["category"] = category_aliases.get(category, "other")
-    else:
-        normalized["category"] = "other"
+    normalized["category"] = _normalize_category(normalized.get("category"))
 
     for field in ("incident_facts", "advice", "emergency_contacts"):
         value = normalized.get(field)
@@ -417,7 +437,9 @@ async def _llm_analyze(payload: EventAnalysisRequest) -> EventAnalysisResponse:
             ANALYSIS_SYSTEM_PROMPT,
             "\n".join(context),
         )
-        return EventAnalysisResponse.model_validate({**result, "provider": "llm"})
+        normalized = dict(result)
+        normalized["category"] = _normalize_category(normalized.get("category"))
+        return EventAnalysisResponse.model_validate({**normalized, "provider": "llm"})
     except (httpx.HTTPError, KeyError, TypeError, ValueError) as e:
         logger.warning("LLM event analysis failed (keyword fallback): %s", e)
         return _keyword_analyze(payload).model_copy(
@@ -513,15 +535,31 @@ async def analyze_event(payload: EventAnalysisRequest) -> EventAnalysisResponse:
 
 @app.post("/evaluate-event", response_model=EventEvaluationResponse)
 async def evaluate_event(payload: EventAnalysisRequest) -> EventEvaluationResponse:
-    # 關鍵字模式不需要外部 API key。LLM 模式的任何失敗（含金鑰未設定、
-    # 逾時、額度用罄）一律退回 keyword 審核——/evaluate-event 不回 503，
-    # 發布流程永遠不被審核服務卡住（可用性優先於完美過濾）。
+    # 第一層：封鎖詞硬底線（免費、賺錢、中獎……）。任何審核模式都先跑本機
+    # 關鍵字比對，命中即拒絕且不再呼叫 LLM——避免 LLM 語意誤判（例如把
+    # 「免費洗髮精發放」當成正常活動），或 LLM 故障 fail-open 時連明確
+    # 違規詞都一併放行。MODERATION_PROVIDER=off 表示審核整體停用，不攔。
+    if MODERATION_PROVIDER != "off":
+        keyword_result = _keyword_moderate(
+            ModerationRequest(title=payload.title, message=payload.message)
+        )
+        if keyword_result.verdict == "spam":
+            return EventEvaluationResponse(
+                decision="reject",
+                reason=keyword_result.reason,
+                analysis=_keyword_analyze(payload),
+            )
+
+    # 第二層：LLM 語意審核（僅在關鍵字未命中時呼叫）。LLM 的任何失敗
+    # （含金鑰未設定、逾時、額度用罄）一律退回 keyword 模式回應——
+    # /evaluate-event 不回 503，發布流程永遠不被審核服務卡住
+    # （可用性優先於完美過濾）；違規內容已由關鍵字底線把關。
     if ANALYSIS_PROVIDER == "llm" or MODERATION_PROVIDER == "llm":
         try:
             return await _llm_evaluate(payload)
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as llm_error:
             # LLM 暫時故障（逾時、額度用罄、格式失敗、金鑰問題）：fail-open
-            # 退回 keyword 審核而非 503 擋發布——可用性優先於完美過濾，
+            # 退回 keyword 分析而非 503 擋發布——可用性優先於完美過濾，
             # 與「API 故障自動 fallback 至 keyword」的設計承諾一致
             logger.warning(
                 "LLM evaluation failed, falling back to keyword moderation: %s",
@@ -530,13 +568,13 @@ async def evaluate_event(payload: EventAnalysisRequest) -> EventEvaluationRespon
             analysis = _keyword_analyze(payload)
             return EventEvaluationResponse(
                 decision="publish",
-                reason="LLM 審核暫時無法使用，已改用關鍵字審核（fail-open）",
+                reason="LLM 審核暫時無法使用，已通過關鍵字審核後發布（fail-open）",
                 analysis=analysis,
             )
 
     analysis = _keyword_analyze(payload)
     return EventEvaluationResponse(
         decision="publish",
-        reason="目前使用關鍵字模式，未執行 LLM 審核",
+        reason="關鍵字模式：未命中封鎖詞，未執行 LLM 審核",
         analysis=analysis,
     )

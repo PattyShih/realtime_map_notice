@@ -130,6 +130,46 @@ async def test_evaluate_event_llm_failure_falls_back_to_keyword(monkeypatch) -> 
     assert body["analysis"]["provider"] == "keyword"
 
 
+def make_blocked_keyword_payload() -> dict:
+    payload = make_evaluate_payload()
+    payload["title"] = "免費洗髮精發放"
+    payload["message"] = "校園後門免費領取，數量有限"
+    return payload
+
+
+@pytest.mark.asyncio
+async def test_evaluate_event_keyword_mode_blocks_blocked_keyword(monkeypatch) -> None:
+    """純 keyword 模式也必須擋封鎖詞：修補前 /evaluate-event 從未比對封鎖清單。"""
+    monkeypatch.setattr(ai_service, "MODERATION_PROVIDER", "keyword")
+    monkeypatch.setattr(ai_service, "ANALYSIS_PROVIDER", "keyword")
+
+    response = await post_evaluate(make_blocked_keyword_payload())
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["decision"] == "reject"
+    assert "免費" in body["reason"]
+
+
+@pytest.mark.asyncio
+async def test_evaluate_event_blocked_keyword_short_circuits_llm(monkeypatch) -> None:
+    """LLM 模式下封鎖詞直接拒絕且不呼叫 LLM——Gemini 語意誤判也不放行。"""
+    monkeypatch.setattr(ai_service, "MODERATION_PROVIDER", "llm")
+    monkeypatch.setattr(ai_service, "ANALYSIS_PROVIDER", "llm")
+    monkeypatch.setattr(ai_service, "OPENAI_API_KEY", "test-key")
+
+    class NoLLMClient:
+        def __init__(self, timeout: float = 8.0) -> None:
+            raise AssertionError("命中封鎖詞時不應該呼叫 LLM")
+
+    monkeypatch.setattr(ai_service.httpx, "AsyncClient", NoLLMClient)
+
+    response = await post_evaluate(make_blocked_keyword_payload())
+
+    body = response.json()
+    assert body["decision"] == "reject"
+
+
 @pytest.mark.asyncio
 async def test_healthz() -> None:
     transport = ASGITransport(app=ai_service.app)
@@ -356,6 +396,40 @@ async def test_gemini_provider_analyzes_event(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_analyze_event_unknown_category_keeps_llm_result(monkeypatch) -> None:
+    monkeypatch.setattr(ai_service, "AI_PROVIDER", "gemini")
+    monkeypatch.setattr(ai_service, "ANALYSIS_PROVIDER", "llm")
+    monkeypatch.setattr(ai_service, "GEMINI_API_KEY", "fake-gemini-key")
+    analysis = {
+        "category": "unsupported_category",
+        "suggested_severity": "info",
+        "summary": "教室內遺失耳機",
+        "incident_facts": ["教室內發現遺失耳機"],
+        "advice": [],
+        "emergency_contacts": [],
+        "report_summary": "教室內遺失耳機",
+        "confidence": 0.8,
+    }
+    client = FakeAsyncClient(
+        timeout=8.0,
+        content=json.dumps(analysis, ensure_ascii=False),
+    )
+    monkeypatch.setattr(
+        ai_service.httpx,
+        "AsyncClient",
+        lambda timeout=8.0: _GeminiTestClient(client),
+    )
+
+    response = await post_analyze(
+        {"title": "有人耳機沒拿", "message": "教室內發現遺失耳機"}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["category"] == "other"
+    assert response.json()["provider"] == "llm"
+
+
+@pytest.mark.asyncio
 async def test_evaluate_event_rejects_non_event_content(monkeypatch) -> None:
     monkeypatch.setattr(ai_service, "AI_PROVIDER", "gemini")
     monkeypatch.setattr(ai_service, "ANALYSIS_PROVIDER", "llm")
@@ -470,6 +544,55 @@ async def test_evaluate_event_normalizes_common_llm_localized_fields(monkeypatch
     assert response.status_code == 200
     assert response.json()["analysis"]["category"] == "other"
     assert response.json()["analysis"]["advice"] == ["請補充更多細節"]
+
+
+@pytest.mark.asyncio
+async def test_evaluate_event_preserves_canonical_lost_found_category(monkeypatch) -> None:
+    monkeypatch.setattr(ai_service, "AI_PROVIDER", "gemini")
+    monkeypatch.setattr(ai_service, "MODERATION_PROVIDER", "llm")
+    monkeypatch.setattr(ai_service, "ANALYSIS_PROVIDER", "llm")
+    monkeypatch.setattr(ai_service, "GEMINI_API_KEY", "fake-gemini-key")
+    evaluation = {
+        "decision": "publish",
+        "reason": "描述了教室內遺失物品",
+        "category": "lost_found",
+        "suggested_severity": "info",
+        "summary": "教室內發現遺失耳機",
+        "incident_facts": ["進修部 ES107 教室有人遺失耳機"],
+        "advice": [],
+        "emergency_contacts": [],
+        "report_summary": "進修部 ES107 教室遺失耳機",
+        "confidence": 0.9,
+    }
+    client = FakeAsyncClient(
+        timeout=8.0,
+        content=json.dumps(evaluation, ensure_ascii=False),
+    )
+    monkeypatch.setattr(
+        ai_service.httpx,
+        "AsyncClient",
+        lambda timeout: _GeminiTestClient(client),
+    )
+
+    response = await post_evaluate(
+        {
+            "title": "進修部 ES107 有人耳機沒拿",
+            "message": "進修部 ES107 教室發現遺失耳機",
+            "severity": "info",
+        }
+    )
+
+    assert response.status_code == 200
+    assert response.json()["analysis"]["category"] == "lost_found"
+    assert response.json()["analysis"]["provider"] == "llm"
+
+
+def test_normalize_unknown_llm_category_to_other() -> None:
+    normalized = ai_service._normalize_evaluation_result(
+        {"category": "unsupported_category"}
+    )
+
+    assert normalized["category"] == "other"
 
 
 @pytest.mark.asyncio
