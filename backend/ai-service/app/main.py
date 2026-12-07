@@ -38,8 +38,12 @@ logger = logging.getLogger(__name__)
 
 # off / keyword / llm
 MODERATION_PROVIDER = os.getenv("MODERATION_PROVIDER") or "keyword"
-# keyword provider 用的封鎖詞，逗號分隔（環境變數設空字串時用預設清單）
-DEFAULT_BLOCKED_KEYWORDS = "免費,賺錢,優惠碼,中獎,點擊連結,借錢,加好友,代開發票,兼職日結"
+# keyword provider 用的封鎖詞，逗號分隔（環境變數設空字串時用預設清單）。
+# 比對方式為「小寫後子字串包含」，line id／id: 等詞不分大小寫皆命中
+DEFAULT_BLOCKED_KEYWORDS = (
+    "免費,賺錢,優惠碼,中獎,點擊連結,借錢,加好友,代開發票,兼職日結,"
+    "加賴,賴id,line id,id:,id：,廣告"
+)
 MODERATION_BLOCKED_KEYWORDS = [
     word.strip()
     for word in (os.getenv("MODERATION_BLOCKED_KEYWORDS") or DEFAULT_BLOCKED_KEYWORDS).split(",")
