@@ -54,8 +54,8 @@ Web App:
 
 - 使用瀏覽器前端框架建立介面。
 - 使用地圖元件顯示校園地圖、使用者定位與事件插旗。
-- 使用 browser Geolocation API 取得目前位置。
-- 定期上傳目前 GPS 座標。
+- 使用 browser Geolocation API 的 `watchPosition()` 持續取得移動中的位置。
+- 更新地圖上的使用者圖釘與位置，並定期上傳最新座標。
 - 透過 WebSocket 接收附近事件通知。
 - 需要處理定位被拒絕、API 失敗、WebSocket 斷線重連與空狀態。
 
@@ -98,7 +98,7 @@ Kubernetes:
 
 ### `POST /locations`
 
-用途：Web App 定期上傳使用者目前位置。
+用途：Web App 定期上傳使用者最新位置；座標由瀏覽器 Geolocation API 持續更新。
 
 Request:
 

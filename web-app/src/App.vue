@@ -63,9 +63,14 @@ const selectCategoryTag = (tag, severity) => {
 
 let expirationTimer = null
 let locationReportTimer = null
+let locationWatchId = null
 let eventsRefreshTimer = null
 let countdownTimer = null
 let lastPublishedEventId = null
+let hasGpsFix = false
+let lastAddressCoords = null
+let lastAddressUpdateAt = 0
+let followUserLocation = true
 
 const fetchAddress = async (lat, lng) => {
   // 優先走後端解析：校園內顯示大樓名（與事件標籤同一套邏輯）、校外顯示路名
@@ -430,17 +435,29 @@ const ensureRadarCircle = (latitude, longitude) => {
   }
 }
 
-const handleLocationSuccess = async (position) => {
+const handleLocationSuccess = async (position, { refreshEvents = true, report = true } = {}) => {
   const { latitude, longitude } = position.coords
+  const isFirstFix = !hasGpsFix
+  hasGpsFix = true
   currentCoords.value = { lat: latitude, lng: longitude }
-  fetchAddress(latitude, longitude)
-  reportLocation(latitude, longitude)
+
+  const shouldRefreshAddress = !lastAddressCoords
+    || getDistance(lastAddressCoords.lat, lastAddressCoords.lng, latitude, longitude) >= 100
+    || Date.now() - lastAddressUpdateAt >= 120000
+  if (shouldRefreshAddress) {
+    lastAddressCoords = { lat: latitude, lng: longitude }
+    lastAddressUpdateAt = Date.now()
+    fetchAddress(latitude, longitude)
+  }
+  if (report || isFirstFix) reportLocation(latitude, longitude)
 
   if (!map.value) return
 
   ensureRadarCircle(latitude, longitude)
 
-  map.value.flyTo([latitude, longitude], 16, { animate: true, duration: 1.2 })
+  if (followUserLocation) {
+    map.value.panTo([latitude, longitude], { animate: true, duration: 0.5 })
+  }
 
   if (userMarker.value) {
     userMarker.value.setLatLng([latitude, longitude])
@@ -450,10 +467,22 @@ const handleLocationSuccess = async (position) => {
       .bindPopup('<b>📍 您的真實位置</b>')
   }
 
-  await fetchNearbyEvents(latitude, longitude)
+  if (refreshEvents) await fetchNearbyEvents(latitude, longitude)
 }
 
 const handleLocationError = async (error, isManual = false) => {
+  if (hasGpsFix) {
+    locationText.value = '定位訊號暫時中斷，顯示最後位置'
+    if (error && error.code === error.PERMISSION_DENIED) {
+      if (locationWatchId !== null) navigator.geolocation.clearWatch(locationWatchId)
+      locationWatchId = null
+      if (locationReportTimer) clearInterval(locationReportTimer)
+      locationReportTimer = null
+    }
+    if (isManual) triggerToast('⚠️ 無法取得新位置，暫時顯示最後定位')
+    return
+  }
+
   let errorMsg = '無法取得精確定位，已切換至預設位置'
   if (error && error.code) {
     switch (error.code) {
@@ -495,14 +524,14 @@ const requestUserLocation = (isManual = false) => {
     return
   }
 
-  navigator.geolocation.getCurrentPosition(
+  if (locationWatchId !== null) navigator.geolocation.clearWatch(locationWatchId)
+  locationWatchId = navigator.geolocation.watchPosition(
     (position) => {
-      handleLocationSuccess(position)
-      if (isManual) triggerToast('📍 已成功更新您的位置')
+      const isFirstFix = !hasGpsFix
+      handleLocationSuccess(position, { refreshEvents: isFirstFix, report: isFirstFix })
+      if (isManual && isFirstFix) triggerToast('📍 已成功更新您的位置')
     },
-    (error) => {
-      handleLocationError(error, isManual)
-    },
+    (error) => handleLocationError(error, isManual),
     { enableHighAccuracy: true, timeout: 8000, maximumAge: 10000 }
   )
 }
@@ -716,6 +745,10 @@ const initApp = () => {
     markerZoomAnimation: false
   }).setView([currentCoords.value.lat, currentCoords.value.lng], 16)
 
+  map.value.on('dragstart', () => {
+    followUserLocation = false
+  })
+
   map.value.on('zoomend', () => {
     markerMap.value.forEach((marker) => marker.update())
     if (userMarker.value) userMarker.value.update()
@@ -775,6 +808,9 @@ onUnmounted(() => {
   if (onlinePollTimer) clearInterval(onlinePollTimer)
   if (reconnectTimeout) clearTimeout(reconnectTimeout)
   if (heartbeatWatchdog) clearInterval(heartbeatWatchdog)
+  if (locationWatchId !== null && navigator.geolocation) {
+    navigator.geolocation.clearWatch(locationWatchId)
+  }
   document.removeEventListener('visibilitychange', handleVisibilityResume)
   window.removeEventListener('online', handleNetworkOnline)
 })
@@ -784,10 +820,11 @@ onUnmounted(() => {
 // ==========================
 const recenterMap = () => {
   if (!map.value) return
+  followUserLocation = true
   if (navigator.geolocation) {
     navigator.geolocation.getCurrentPosition(
       (position) => {
-        handleLocationSuccess(position)
+        handleLocationSuccess(position, { refreshEvents: true, report: true })
         map.value.flyTo([position.coords.latitude, position.coords.longitude], 16, { animate: true, duration: 1.2 })
         triggerToast('📍 已回到您的當前位置')
       },
